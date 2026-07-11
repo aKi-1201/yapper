@@ -9,8 +9,20 @@ services:
       TZ: ${TZ:-Asia/Taipei}
     restart: unless-stopped
     network_mode: "bridge"
-    mem_limit: 256m
-    cpus: 1
+    # TS-133 只有 4 核、2GB 記憶體且不可擴充，且同一台機器上還跑 Navidrome、
+    # Jellyfin、AdGuardHome。原本 256m/1 CPU 太緊繃會造成忽快忽慢／吃指令，
+    # 但這裡也不宜一次拿太多——Jellyfin（尤其轉碼時）是真正的重量級用戶，
+    # AdGuardHome 是全網路 DNS，不該被機器人擠到沒資源可用。
+    # 以下數字是「足夠修掉卡頓，但不獨占資源」的折衷值：
+    #   - cpus 1.5：比原本 1 顆多一點餘裕，避免切歌瞬間跟 yt-dlp 解析搶同一顆核心，
+    #     但不像滿 2 顆那樣在 Jellyfin 轉碼時把它的核心擠光。
+    #   - mem_limit/memswap_limit 384m：比原本 256m 寬裕約 50%，同時把 swap 溢位
+    #     關掉，避免任何一個容器（不只機器人）被拖進系統碟 swap 而拖累全部服務。
+    # 建議先用 `docker stats` 觀察 Jellyfin/Navidrome/AdGuardHome 的實際用量，
+    # 再依剩餘資源微調這兩個數字。
+    mem_limit: 384m
+    memswap_limit: 384m
+    cpus: 1.5
     pids_limit: 100
     security_opt:
       - no-new-privileges:true

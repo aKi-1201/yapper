@@ -18,14 +18,8 @@ app_commands_synced = False
 
 # 2. 設定 yt-dlp 與 FFmpeg 的參數
 ytdl_format_options = {
-    "format": "best",
-    "extractor_args": {
-        "youtube": {
-            "player_client": ["android"],
-            "player_skip": ["webpage", "configs"],
-            "skip": ["dash", "hls"],
-        }
-    },
+    # 優先尋找 opus 且 <= 96k 的音訊，找不到再退而求其次，這樣能最大化節省頻寬與轉碼效能
+    "format": "bestaudio[acodec=opus][abr<=96]/bestaudio[abr<=96]/bestaudio/best",
     "outtmpl": "%(extractor)s-%(id)s-%(title)s.%(ext)s",
     "restrictfilenames": True,
     "cachedir": False,
@@ -37,11 +31,10 @@ ytdl_format_options = {
     "no_warnings": True,
     "default_search": "ytsearch",
     "source_address": "0.0.0.0",
-    "cookiefile": "cookies.txt",
-    "skip_download": True,
-    "no_check_formats": True,
-    "youtube_include_dash_manifest": False,
-    "youtube_include_hls_manifest": False,
+    # 避免網路狀況不佳時 extract_info 卡住太久，導致指令看起來像「沒反應」。
+    # 寧可快速失敗回報錯誤，也不要讓 NAS 的執行緒被一個延遲的請求占住。
+    "socket_timeout": 10,
+    "retries": 3,
 }
 
 ffmpeg_options = {
@@ -66,6 +59,10 @@ class Song:
     webpage_url: str
     stream_url: str
     duration: Optional[int] = None
+    # yt-dlp 在抓取資訊時其實就已經知道來源的音訊編碼與位元率，
+    # 保留下來就不必在播放前再對串流網址多做一次探測。
+    acodec: Optional[str] = None
+    abr: Optional[float] = None
 
 
 @dataclass
@@ -123,24 +120,23 @@ async def extract_song(query: str) -> Song:
             raise ValueError("找不到可播放的結果")
         data = entries[0]
 
-    formats = data.get("formats") or []
-    stream_url = None
-    # Prefer audio-containing formats with valid URLs (iterate in reverse for higher quality first)
-    for f in reversed(formats):
-        if f.get("acodec") not in (None, "none") and f.get("url"):
-            stream_url = f["url"]
-            break
-    # Fallback to top-level URL if no audio-only format was found
-    if not stream_url:
-        stream_url = data.get("url")
-
+    stream_url = data.get("url")
     title = data.get("title") or "未知標題"
     webpage_url = data.get("webpage_url") or query
     duration = data.get("duration")
+    acodec = data.get("acodec")
+    abr = data.get("abr")
 
     if not stream_url:
         raise ValueError("取得串流網址失敗")
-    return Song(title=title, webpage_url=webpage_url, stream_url=stream_url, duration=duration)
+    return Song(
+        title=title,
+        webpage_url=webpage_url,
+        stream_url=stream_url,
+        duration=duration,
+        acodec=acodec,
+        abr=abr,
+    )
 
 
 def classify_error(error: Exception) -> str:
@@ -277,11 +273,30 @@ async def ensure_voice_for_play(ctx: commands.Context) -> bool:
     return True
 
 
-async def create_audio_source(stream_url: str) -> discord.FFmpegOpusAudio:
-    # from_probe 會在可行時使用 copy，讓 Opus 來源可直通送進 Discord。
-    return await discord.FFmpegOpusAudio.from_probe(
-        stream_url,
-        method="fallback",
+def _resolve_opus_playback_params(song: Song) -> tuple[Optional[str], int]:
+    """判斷能不能對這首歌直接走 Opus 直通（-c:a copy）。
+
+    ytdl_format_options 已經優先挑選 opus 音訊格式，extract_song() 也把
+    yt-dlp 回傳的 acodec/abr 存進 Song 了，所以這裡不需要另外再開一次
+    ffmpeg/ffprobe 去「猜」串流內容——用 yt-dlp 已知的結果直接判斷即可。
+    """
+    is_opus = bool(song.acodec) and "opus" in song.acodec.lower()
+    codec = "opus" if is_opus else None  # None 時 FFmpegOpusAudio 會自動轉碼為 libopus
+    bitrate = int(round(song.abr)) if song.abr else 96
+    return codec, bitrate
+
+
+def create_audio_source(song: Song) -> discord.FFmpegOpusAudio:
+    # 重點優化：原本的 from_probe(method="fallback") 在幕後會「額外」對串流網址
+    # 再跑一次完整的 ffmpeg -i 連線去讀取 header 判斷編碼，等於每首歌都要多開一條
+    # 網路連線＋多一個行程，探測完還直接丟棄，真正播放時又要重新連線一次。
+    # 在資源有限的 NAS 上，這一來一回正是造成播放忽快忽慢、指令延遲的主因之一。
+    # 我們已經從 yt-dlp 的 metadata 知道編碼資訊，可以省略探測，直接建立播放來源。
+    codec, bitrate = _resolve_opus_playback_params(song)
+    return discord.FFmpegOpusAudio(
+        song.stream_url,
+        bitrate=bitrate,
+        codec=codec,
         **ffmpeg_options,
     )
 
@@ -307,7 +322,7 @@ async def play_next(ctx: commands.Context) -> None:
         state.now_playing = next_song
 
     try:
-        source = await create_audio_source(next_song.stream_url)
+        source = create_audio_source(next_song)
     except Exception as error:
         state.now_playing = None
         await ctx.send(f"⚠️ 無法建立 Opus 音訊來源：{classify_error(error)}")
